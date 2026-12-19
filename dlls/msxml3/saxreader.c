@@ -842,11 +842,28 @@ static size_t convert_get_raw_length(struct input_buffer *buffer)
     {
         if (buffer->code_page == CP_UTF8)
         {
-            /* Incomplete single byte char, look for a start byte of multibyte char. */
+            /* Not a single-byte case. */
             if (raw->data[size-1] & 0x80)
             {
-                while (--size && !(raw->data[size] & 0xc0))
-                    ;
+                /* Leading byte 11xxxxxx, skip one. */
+                if ((raw->data[size-1] & 0xc0) == 0xc0)
+                {
+                    --size;
+                }
+                /* One of continuation bytes 10xxxxxx. */
+                else if ((raw->data[size-1] & 0xc0) == 0x80)
+                {
+                    /* Second byte of 3 or 4 byte sequence, skip two. */
+                    if (size >= 2 && ((raw->data[size-2] & 0xe0) == 0xe0))
+                    {
+                        size -= 2;
+                    }
+                    /* Third byte of 4 byte sequence, skip three. */
+                    else if (size >= 3 && ((raw->data[size-3] & 0xf0) == 0xf0))
+                    {
+                        size -= 3;
+                    }
+                }
             }
         }
         else if (is_mb_codepage(buffer->code_page))
@@ -937,6 +954,7 @@ struct saxlocator
     struct input_buffer buffer;
     struct text_position start_document_position;
     HRESULT status;
+    struct saxparser_error *error;
 };
 
 static inline struct saxreader *impl_from_IVBSAXXMLReader(IVBSAXXMLReader *iface)
@@ -1008,8 +1026,14 @@ static inline HRESULT get_feature_value(const struct saxreader *reader, enum sax
 
 static void saxreader_set_error(struct saxlocator *locator, HRESULT status)
 {
+    struct encoded_buffer *buffer = &locator->buffer.utf16;
+
     if (locator->status == S_OK)
+    {
         locator->status = status;
+        if (locator->error)
+            locator->error->src_text = SysAllocString((WCHAR *)buffer->data);
+    }
 }
 
 static struct dtd * saxreader_new_dtd(struct saxlocator *locator)
@@ -2628,7 +2652,7 @@ static const struct ISAXLocatorVtbl SAXLocatorVtbl =
 };
 
 static HRESULT saxlocator_create(struct saxreader *reader, ISequentialStream *stream,
-        bool vbInterface, struct saxlocator **obj)
+        struct saxparser_error *error, bool vbInterface, struct saxlocator **obj)
 {
     struct saxlocator *locator;
     HRESULT hr;
@@ -2644,6 +2668,7 @@ static HRESULT saxlocator_create(struct saxreader *reader, ISequentialStream *st
     locator->ISAXAttributes_iface.lpVtbl = &isaxattributes_vtbl;
     locator->refcount = 1;
     locator->vbInterface = vbInterface;
+    locator->error = error;
 
     locator->saxreader = reader;
     ISAXXMLReader_AddRef(&reader->ISAXXMLReader_iface);
@@ -4928,7 +4953,8 @@ static void saxreader_parse_endtag(struct saxlocator *locator)
     }
 
     saxreader_free_name(&name);
-    saxreader_set_error(locator, hr);
+    if (FAILED(hr))
+        saxreader_set_error(locator, hr);
 }
 
 static bool saxreader_is_xml_pi(BSTR name)
@@ -6519,12 +6545,12 @@ static void saxreader_detect_encoding(struct saxlocator *locator, bool force_utf
 }
 
 static HRESULT saxreader_parse_stream(struct saxreader *reader, ISequentialStream *stream,
-        bool force_utf16, bool vbInterface)
+        bool force_utf16, struct saxparser_error *error, bool vbInterface)
 {
     struct saxlocator *locator;
     HRESULT hr;
 
-    if (FAILED(hr = saxlocator_create(reader, stream, vbInterface, &locator)))
+    if (FAILED(hr = saxlocator_create(reader, stream, error, vbInterface, &locator)))
         return hr;
 
     while (locator->state != SAX_PARSER_EOF)
@@ -6668,7 +6694,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
 
             if (FAILED(hr = stream_wrapper_create((const void *)str, SysStringByteLen(str), &stream)))
                 return hr;
-            hr = saxreader_parse_stream(reader, stream, true, vbInterface);
+            hr = saxreader_parse_stream(reader, stream, true, NULL, vbInterface);
             ISequentialStream_Release(stream);
             break;
         }
@@ -6685,7 +6711,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
             size = (uBound - lBound + 1) * SafeArrayGetElemsize(V_ARRAY(&input));
             if (SUCCEEDED(hr = stream_wrapper_create(data, size, &stream)))
             {
-                hr = saxreader_parse_stream(reader, stream, false, vbInterface);
+                hr = saxreader_parse_stream(reader, stream, false, NULL, vbInterface);
                 ISequentialStream_Release(stream);
             }
             SafeArrayUnaccessData(V_ARRAY(&input));
@@ -6706,7 +6732,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
 
                 IXMLDOMDocument_get_xml(xmlDoc, &bstrData);
                 stream_wrapper_create(bstrData, SysStringByteLen(bstrData), &stream);
-                hr = saxreader_parse_stream(reader, stream, false, vbInterface);
+                hr = saxreader_parse_stream(reader, stream, false, NULL, vbInterface);
                 ISequentialStream_Release(stream);
                 IXMLDOMDocument_Release(xmlDoc);
                 SysFreeString(bstrData);
@@ -6721,7 +6747,7 @@ static HRESULT saxreader_parse(struct saxreader *reader, VARIANT input, bool vbI
 
             if (stream)
             {
-                hr = saxreader_parse_stream(reader, stream, false, vbInterface);
+                hr = saxreader_parse_stream(reader, stream, false, NULL, vbInterface);
                 ISequentialStream_Release(stream);
             }
             else
@@ -6748,7 +6774,7 @@ static HRESULT internal_vbonDataAvailable(void *obj, char *ptr, DWORD len)
 
     if (SUCCEEDED(hr = stream_wrapper_create(ptr, len, &stream)))
     {
-        hr = saxreader_parse_stream(reader, stream, false, true);
+        hr = saxreader_parse_stream(reader, stream, false, NULL, true);
         ISequentialStream_Release(stream);
     }
     return hr;
@@ -6762,7 +6788,7 @@ static HRESULT internal_onDataAvailable(void *obj, char *ptr, DWORD len)
 
     if (SUCCEEDED(hr = stream_wrapper_create(ptr, len, &stream)))
     {
-        hr = saxreader_parse_stream(reader, stream, false, false);
+        hr = saxreader_parse_stream(reader, stream, false, NULL, false);
         ISequentialStream_Release(stream);
     }
     return hr;
@@ -7466,10 +7492,11 @@ static ULONG WINAPI saxxmlreader_extension_Release(ISAXXMLReaderExtension *iface
     return IVBSAXXMLReader_Release(&reader->IVBSAXXMLReader_iface);
 }
 
-static HRESULT WINAPI saxxmlreader_extension_parseUTF16(ISAXXMLReaderExtension *iface, ISequentialStream *stream)
+static HRESULT WINAPI saxxmlreader_extension_parse(ISAXXMLReaderExtension *iface,
+        ISequentialStream *stream, BOOL force_utf16, struct saxparser_error *error)
 {
     struct saxreader *reader = impl_from_ISAXXMLReaderExtension(iface);
-    return saxreader_parse_stream(reader, stream, true, false);
+    return saxreader_parse_stream(reader, stream, force_utf16, error, false);
 }
 
 static const struct ISAXXMLReaderExtensionVtbl saxxmlreaderextensionvtbl =
@@ -7477,7 +7504,7 @@ static const struct ISAXXMLReaderExtensionVtbl saxxmlreaderextensionvtbl =
     saxxmlreader_extension_QueryInterface,
     saxxmlreader_extension_AddRef,
     saxxmlreader_extension_Release,
-    saxxmlreader_extension_parseUTF16,
+    saxxmlreader_extension_parse,
 };
 
 static const tid_t saxreader_iface_tids[] =
@@ -7606,7 +7633,7 @@ HRESULT parse_xml_decl_body(const WCHAR *text, BSTR *version, BSTR *encoding, BS
     hr = saxreader_create(MSXML3, &reader);
     if (SUCCEEDED(hr))
     {
-        hr = saxlocator_create(reader, stream, false, &locator);
+        hr = saxlocator_create(reader, stream, NULL, false, &locator);
         ISAXXMLReader_Release(&reader->ISAXXMLReader_iface);
     }
 

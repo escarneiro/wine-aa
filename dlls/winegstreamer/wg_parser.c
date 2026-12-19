@@ -263,6 +263,8 @@ static NTSTATUS wg_parser_stream_enable(void *args)
 
     pthread_mutex_lock(&parser->mutex);
 
+    if (stream->desired_caps)
+        gst_caps_unref(stream->desired_caps);
     stream->desired_caps = wg_format_to_caps(format);
     stream->enabled = true;
 
@@ -594,6 +596,7 @@ static gboolean autoplug_query_cb(GstElement *bin, GstPad *child,
 
         GST_INFO("Result %"GST_PTR_FORMAT, result);
         gst_query_set_caps_result(query, result);
+        gst_caps_unref(result);
 
         return TRUE;
     }
@@ -703,6 +706,8 @@ static gboolean sink_event_cb(GstPad *pad, GstObject *parent, GstEvent *event)
 
             gst_event_parse_caps(event, &caps);
             pthread_mutex_lock(&parser->mutex);
+            if (stream->current_caps)
+                gst_caps_unref(stream->current_caps);
             stream->current_caps = gst_caps_ref(caps);
             pthread_mutex_unlock(&parser->mutex);
             pthread_cond_signal(&parser->init_cond);
@@ -897,7 +902,7 @@ static struct wg_parser_stream *create_stream(struct wg_parser *parser)
     pthread_cond_init(&stream->event_cond, NULL);
     pthread_cond_init(&stream->event_empty_cond, NULL);
 
-    sprintf(pad_name, "qz_sink_%u", parser->stream_count);
+    snprintf(pad_name, sizeof(pad_name), "qz_sink_%u", parser->stream_count);
     stream->my_sink = gst_pad_new(pad_name, GST_PAD_SINK);
     gst_pad_set_element_private(stream->my_sink, stream);
     gst_pad_set_chain_function(stream->my_sink, sink_chain_cb);
@@ -934,6 +939,8 @@ static void free_stream(struct wg_parser_stream *stream)
         gst_caps_unref(stream->codec_caps);
     if (stream->current_caps)
         gst_caps_unref(stream->current_caps);
+    if (stream->desired_caps)
+        gst_caps_unref(stream->desired_caps);
 
     free(stream);
 }
