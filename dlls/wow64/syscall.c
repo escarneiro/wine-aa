@@ -91,6 +91,7 @@ struct user_apc_frame
 SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
 
 static WOW64INFO *wow64info;
+static WORD cs32_sel;
 static WORD ss32_sel;
 
 /* cpu backend dll functions */
@@ -212,6 +213,7 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
             I386_CONTEXT ctx = { CONTEXT_I386_ALL };
             CONTEXT_EX *context_ex, *src_ex = NULL;
             ULONG esp, flags, context_length;
+            WOW64_CPU_AREA_INFO cpu_area;
 
             C_ASSERT( offsetof(struct exc_stack_layout32, context) == 0x58 );
 
@@ -232,6 +234,13 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
                     memcpy( ctx.ExtendedRegisters, &ctx64->FltSave, sizeof(ctx.ExtendedRegisters) );
                 if ((ctx64->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
                     src_ex = (CONTEXT_EX *)(ctx64 + 1);
+            }
+            else if (!RtlWow64GetCpuAreaInfo( NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED], 0, &cpu_area ))
+            {
+                I386_CONTEXT *ctx32 = cpu_area.Context;
+
+                if ((ctx32->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE)
+                    src_ex = (CONTEXT_EX *)(ctx32 + 1);
             }
 
             flags = ctx.ContextFlags;
@@ -255,7 +264,9 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
             ctx.Esp = PtrToUlong( stack );
             ctx.Eip = pLdrSystemDllInitBlock->pKiUserExceptionDispatcher;
             ctx.EFlags &= ~(0x100|0x400|0x40000);
-            ctx.ContextFlags = CONTEXT_I386_CONTROL;
+            ctx.ContextFlags = CONTEXT_I386_CONTROL | CONTEXT_I386_SEGMENTS;
+            ctx.SegCs = cs32_sel;
+            ctx.SegDs = ctx.SegEs = ctx.SegSs = ss32_sel;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
 
             TRACE( "exception %08lx dispatcher %08lx stack %08lx eip %08lx\n",
@@ -307,11 +318,13 @@ static void __attribute__((used)) call_raise_user_exception_dispatcher( ULONG co
         {
             I386_CONTEXT ctx;
 
-            ctx.ContextFlags = CONTEXT_I386_CONTROL;
+            ctx.ContextFlags = CONTEXT_I386_CONTROL | CONTEXT_I386_SEGMENTS;
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             ctx.Esp -= sizeof(ULONG);
             *(ULONG *)ULongToPtr( ctx.Esp ) = ctx.Eip;
             ctx.Eip = (ULONG_PTR)pKiRaiseUserExceptionDispatcher;
+            ctx.SegCs = cs32_sel;
+            ctx.SegDs = ctx.SegEs = ctx.SegSs = ss32_sel;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
         }
         break;
@@ -1053,6 +1066,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     {
         I386_CONTEXT ctx = { CONTEXT_I386_CONTROL };
         RtlWow64GetThreadContext( GetCurrentThread(), &ctx );
+        cs32_sel = ctx.SegCs;
         ss32_sel = ctx.SegSs;
     }
 
@@ -1349,6 +1363,8 @@ void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CON
 
             ctx.Esp = PtrToUlong( stack );
             ctx.Eip = pLdrSystemDllInitBlock->pKiUserApcDispatcher;
+            ctx.SegCs = cs32_sel;
+            ctx.SegDs = ctx.SegEs = ctx.SegSs = ss32_sel;
             frame.wow_context = &stack->context;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             cpu_simulate();
@@ -1437,6 +1453,8 @@ NTSTATUS WINAPI Wow64KiUserCallbackDispatcher( ULONG id, void *args, ULONG len,
 
             ctx.Esp = PtrToUlong( stack );
             ctx.Eip = pLdrSystemDllInitBlock->pKiUserCallbackDispatcher;
+            ctx.SegCs = cs32_sel;
+            ctx.SegDs = ctx.SegEs = ctx.SegSs = ss32_sel;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
 
             if (!setjmp( frame.jmpbuf ))

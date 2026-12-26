@@ -1764,8 +1764,9 @@ static void test_token_attr(void)
     TOKEN_DEFAULT_DACL *Dacl;
     BOOL ret;
     DWORD i, GLE;
-    LPSTR SidString;
+    char *SidString, *SidString2;
     SECURITY_IMPERSONATION_LEVEL ImpersonationLevel;
+    TOKEN_ELEVATION_TYPE elevation;
     ACL *acl;
 
     /* cygwin-like use case */
@@ -1793,6 +1794,9 @@ static void test_token_attr(void)
     SetLastError(0xdeadbeef);
     ret = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &Token);
     ok(ret, "OpenProcessToken failed with error %ld\n", GetLastError());
+
+    ret = GetTokenInformation(Token, TokenElevationType, &elevation, sizeof(elevation), &Size);
+    ok(ret, "got error %lu\n", GetLastError());
 
     /* groups */
     /* insufficient buffer length */
@@ -1859,7 +1863,6 @@ static void test_token_attr(void)
 
     ConvertSidToStringSidA(User->User.Sid, &SidString);
     trace("TokenUser: %s attr: 0x%08lx\n", SidString, User->User.Attributes);
-    LocalFree(SidString);
     free(User);
 
     /* owner */
@@ -1871,9 +1874,14 @@ static void test_token_attr(void)
     ok(ret,
         "GetTokenInformation(TokenOwner) failed with error %ld\n", GetLastError());
 
-    ConvertSidToStringSidA(Owner->Owner, &SidString);
-    trace("TokenOwner: %s\n", SidString);
+    ConvertSidToStringSidA(Owner->Owner, &SidString2);
+    trace("TokenOwner: %s\n", SidString2);
+    if (elevation == TokenElevationTypeLimited)
+        ok(!strcmp(SidString2, SidString), "owner %s <> user %s\n", SidString2, SidString);
+    else
+        ok(!strcmp(SidString2, "S-1-5-32-544"), "owner %s <> S-1-5-32-544\n", SidString2);
     LocalFree(SidString);
+    LocalFree(SidString2);
     free(Owner);
 
     /* logon */

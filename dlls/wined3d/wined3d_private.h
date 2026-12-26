@@ -2331,6 +2331,7 @@ enum wined3d_pci_device
     CARD_NVIDIA_AMPERE_A10          = 0x2236,
     CARD_NVIDIA_AMPERE_A10G         = 0x2237,
     CARD_NVIDIA_L4                  = 0x27b8,
+    CARD_NVIDIA_RTX_PRO_4500SERVER  = 0x2c3a,
     CARD_NVIDIA_GEFORCE_RTX4060     = 0x2882,
     CARD_NVIDIA_GEFORCE_RTX4060M    = 0x28a0,
     CARD_NVIDIA_GEFORCE_RTX4060TI8G = 0x2803,
@@ -3074,6 +3075,8 @@ struct wined3d_device
     struct wined3d_swapchain **swapchains;
     UINT swapchain_count;
     unsigned int max_frame_latency;
+    CRITICAL_SECTION frame_latency_lock;
+    CONDITION_VARIABLE frame_latency_cv;
 
     struct list             resources; /* a linked list to track resources created by the device */
     struct list             shaders;   /* a linked list to track shaders (pixel and vertex)      */
@@ -3739,7 +3742,7 @@ void wined3d_cs_emit_decode(struct wined3d_decoder *decoder, struct wined3d_deco
 void wined3d_device_context_emit_clear_uav(struct wined3d_device_context *context,
         struct wined3d_unordered_access_view *view, const struct wined3d_uvec4 *clear_value, bool fp);
 void wined3d_cs_emit_preload_resource(struct wined3d_cs *cs, struct wined3d_resource *resource);
-void wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain, const RECT *src_rect,
+HRESULT wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain, const RECT *src_rect,
         const RECT *dst_rect, HWND dst_window_override, unsigned int swap_interval, uint32_t flags);
 void wined3d_cs_emit_set_color_key(struct wined3d_cs *cs, struct wined3d_texture *texture,
         WORD flags, const struct wined3d_color_key *color_key);
@@ -4120,7 +4123,22 @@ struct wined3d_swapchain
     RECT front_buffer_update;
     unsigned int swap_interval;
     unsigned int max_frame_latency;
+    /* For swapchains with WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT,
+     * we expose a semaphore, which is released when a frame is completed and
+     * the application is supposed to acquire before submitting. If the latency
+     * is raised, the semaphore is released, but lowering the latency does
+     * nothing.
+     *
+     * For swapchains without the flag, the latency can be raised and lowered,
+     * and this actually has an effect, including for cases where there are
+     * outstanding frames. It would be nice to use the semaphore in this case
+     * too, but these latency changes would require more work and less idiomatic
+     * code to deal with, so instead we just use an explicit count of
+     * outstanding frames, combined with a device-wide lock and condition
+     * variable. */
     HANDLE frame_latency_semaphore;
+    unsigned int current_buffer_index;
+    unsigned int outstanding_frames;
 
     /* Performance tracking */
     LARGE_INTEGER last_present_time;
