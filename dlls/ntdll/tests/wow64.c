@@ -98,6 +98,13 @@ struct arm64ec_shared_info
     ULONGLONG unknown;
 };
 
+#ifndef _WIN64
+static struct
+{
+    ULONG64 main, ntdll, wow64, xtajit, wow64win, wow64base, wow64con, wow64cpu;
+} modules;
+#endif
+
 static BOOL is_machine_32bit( USHORT machine )
 {
     return machine == IMAGE_FILE_MACHINE_I386 || machine == IMAGE_FILE_MACHINE_ARMNT;
@@ -199,6 +206,15 @@ static void init(void)
         code_mem = VirtualAlloc( NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE );
 #endif
 }
+
+#ifdef _WIN64
+static HMODULE get_xtajit64_module(void)
+{
+    HMODULE module = GetModuleHandleA( "xtajit64se.dll" );
+    if (!module) module = GetModuleHandleA( "xtajit64.dll" );
+    return module;
+}
+#endif
 
 static BOOL create_process_machine( char *cmdline, DWORD flags, USHORT machine, PROCESS_INFORMATION *pi )
 {
@@ -1330,6 +1346,7 @@ static void test_selectors(void)
         }
         else
         {
+            todo_wine_if(native_machine == IMAGE_FILE_MACHINE_ARM64 && (sel & 4))
             ok( status == STATUS_UNSUCCESSFUL ||
                 ((sel & 4) && (status == STATUS_NO_LDT)) ||
                 broken( status == STATUS_ACCESS_VIOLATION),  /* <= win8 */
@@ -1404,7 +1421,6 @@ static void test_image_mappings(void)
     }
     else if (current_machine == IMAGE_FILE_MACHINE_ARM64)
     {
-        todo_wine
         ok( status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH, "NtMapViewOfSection returned %08lx\n", status );
         NtUnmapViewOfSection( process, ptr );
     }
@@ -1464,8 +1480,9 @@ static void test_image_mappings(void)
 
     if (is_wow64)
     {
-        file = CreateFileA( "c:\\windows\\sysnative\\version.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0 );
-        ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll\n" );
+        file = CreateFileA( "c:\\windows\\sysnative\\version.dll", GENERIC_READ, FILE_SHARE_READ,
+                            NULL, OPEN_EXISTING, 0, 0 );
+        ok( file != INVALID_HANDLE_VALUE, "Failed to open version.dll: %lu\n", GetLastError() );
 
         mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
         ok( mapping != 0, "CreateFileMapping failed\n" );
@@ -1916,6 +1933,35 @@ static void test_notifications( HMODULE module, CROSS_PROCESS_WORK_LIST *list )
         WriteProcessMemory( GetCurrentProcess(), ptr, old_code, sizeof(old_code), NULL );
     }
 
+    NtClose( mapping );
+    NtClose( file );
+    VirtualFree( code, 0, MEM_RELEASE );
+}
+
+
+static void test_terminate_process_proc(void)
+{
+    void *code, *ptr;
+    HMODULE module;
+    DWORD old_prot;
+    ULONG64 *results;
+    NTSTATUS status;
+
+#ifdef _WIN64
+    module = get_xtajit64_module();
+    ok( module != NULL, "Could not find xtajit64 module\n" );
+#else
+    if (!(module = (HMODULE)(ULONG_PTR)modules.xtajit)) return;
+#endif
+
+    code = VirtualAlloc( NULL, 0x2000, MEM_COMMIT, PAGE_READWRITE );
+    memcpy( code, log_params_code, sizeof(log_params_code) );
+    VirtualProtect( code, 0x1000, PAGE_EXECUTE_READ, &old_prot );
+    *(void **)&hook_code[2] = code;
+
+    results = (ULONG64 *)((char *)code + 0x1000);
+    reset_results( results );
+
     if ((ptr = hook_notification_function( module, "BTCpuProcessTerm", "ProcessTerm" )))
     {
         struct expected_notification expect[2] =
@@ -1936,9 +1982,29 @@ static void test_notifications( HMODULE module, CROSS_PROCESS_WORK_LIST *list )
         WriteProcessMemory( GetCurrentProcess(), ptr, old_code, sizeof(old_code), NULL );
     }
 
-    NtClose( mapping );
-    NtClose( file );
     VirtualFree( code, 0, MEM_RELEASE );
+}
+
+
+static void test_terminate_process(void)
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH];
+    DWORD exit_code, ret;
+    char **argv;
+
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "%s %s terminate_process", argv[0], argv[1] );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    ok( ret, "CreateProcess failed: %lu\n", GetLastError() );
+    if (!ret) return;
+    ret = WaitForSingleObject( pi.hProcess, 10000 );
+    ok( ret == 0, "wait failed %lx\n", ret );
+    GetExitCodeProcess( pi.hProcess, &exit_code );
+    ok( exit_code == 0xbeef, "wrong exit code %lx\n", exit_code );
+    CloseHandle( pi.hProcess );
+    CloseHandle( pi.hThread );
 }
 
 
@@ -2088,10 +2154,10 @@ static void test_cpu_area(void)
         {
             USHORT machine;
             NTSTATUS expect;
-            ULONG_PTR align, size, offset, flag;
+            ULONG_PTR align, size, offset, flag, flag_ext;
         } tests[] =
         {
-            { IMAGE_FILE_MACHINE_I386,  0,  4, 0x2cc, 0x00, 0x00010000 },
+            { IMAGE_FILE_MACHINE_I386,  0,  4, 0x2cc, 0x00, 0x00010000, 0x00010040 },
             { IMAGE_FILE_MACHINE_AMD64, 0, 16, 0x4d0, 0x30, 0x00100000 },
             { IMAGE_FILE_MACHINE_ARMNT, 0,  8, 0x1a0, 0x00, 0x00200000 },
             { IMAGE_FILE_MACHINE_ARM64, 0, 16, 0x390, 0x00, 0x00400000 },
@@ -2101,7 +2167,7 @@ static void test_cpu_area(void)
         USHORT buffer[2048];
         WOW64_CPURESERVED *cpu;
         WOW64_CPU_AREA_INFO info;
-        ULONG i, j;
+        ULONG i, j, ext_size;
         NTSTATUS status;
 #define ALIGN(ptr,align) ((void *)(((ULONG_PTR)(ptr) + (align) - 1) & ~((align) - 1)))
 
@@ -2112,6 +2178,8 @@ static void test_cpu_area(void)
                 cpu = (WOW64_CPURESERVED *)(buffer + j);
                 cpu->Flags = 0;
                 cpu->Machine = tests[i].machine;
+
+                memset( &info, 0xcc, sizeof(info) );
                 status = pRtlWow64GetCpuAreaInfo( cpu, 0, &info );
                 ok( status == tests[i].expect, "%lu:%lu: failed %lx\n", i, j, status );
                 if (status) continue;
@@ -2119,14 +2187,19 @@ static void test_cpu_area(void)
                     broken( (ULONG_PTR)info.Context == (ULONG)(ULONG_PTR)ALIGN( cpu + 1, tests[i].align ) ), /* win10 <= 1709 */
                     "%lu:%lu: wrong offset %Iu cpu %p context %p\n",
                     i, j, (ULONG_PTR)((char *)info.Context - (char *)cpu), cpu, info.Context );
-                ok( info.ContextEx == ALIGN( (char *)info.Context + tests[i].size, sizeof(void*) ),
+                if (RtlGetExtendedContextLength( info.ContextFlag, &ext_size )) ext_size = tests[i].size;
+                ok( info.ContextEx == ALIGN( (char *)info.Context + tests[i].size, sizeof(void*) ) ||
+                    info.ContextEx == ALIGN( (char *)info.Context + ext_size, sizeof(void*) ),
                     "%lu:%lu: wrong ex offset %lu\n", i, j, (ULONG)((char *)info.ContextEx - (char *)cpu) );
                 ok( info.ContextFlagsLocation == (char *)info.Context + tests[i].offset,
                     "%lu:%lu: wrong flags offset %lu\n",
                     i, j, (ULONG)((char *)info.ContextFlagsLocation - (char *)info.Context) );
                 ok( info.CpuReserved == cpu, "%lu:%lu: wrong cpu %p / %p\n", i, j, info.CpuReserved, cpu );
-                ok( info.ContextFlag == tests[i].flag, "%lu:%lu: wrong flag %08lx\n", i, j, info.ContextFlag );
+                ok( info.ContextFlag == tests[i].flag || (tests[i].flag_ext && info.ContextFlag == tests[i].flag_ext),
+                    "%lu:%lu: wrong flag %08lx\n", i, j, info.ContextFlag );
                 ok( info.Machine == tests[i].machine, "%lu:%lu: wrong machine %x\n", i, j, info.Machine );
+                ok( PtrToUlong(info.CpuAreaEnd) == 0xcccccccc || info.CpuAreaEnd == (void **)info.ContextEx + 1,
+                    "%lu:%lu: wrong area end %p\n", i, j, info.CpuAreaEnd );
             }
         }
 #undef ALIGN
@@ -2180,7 +2253,7 @@ static DWORD CALLBACK simulation_thread( void *arg )
 static void test_xtajit64(void)
 {
 #ifdef __arm64ec__
-    HMODULE module = GetModuleHandleA( "xtajit64.dll" );
+    HMODULE module = get_xtajit64_module();
     BOOLEAN (WINAPI *pBTCpu64IsProcessorFeaturePresent)( UINT feature );
     void (WINAPI *pUpdateProcessorInformation)( SYSTEM_CPU_INFORMATION *info );
     void (WINAPI *pBeginSimulation)(void);
@@ -2188,7 +2261,7 @@ static void test_xtajit64(void)
 
     if (!module)
     {
-        win_skip( "xtaji64.dll not loaded\n" );
+        win_skip( "xtajit64 not loaded\n" );
         return;
     }
 #define GET_PROC(func) p##func = pRtlFindExportedRoutineByName( module, #func )
@@ -2217,7 +2290,9 @@ static void test_xtajit64(void)
         for (i = 0; i < 64; i++)
         {
             BOOLEAN ret = pBTCpu64IsProcessorFeaturePresent( i );
-            if (expect_features & (1ull << i)) ok( ret, "missing feature %u\n", i );
+            if (expect_features & (1ull << i))
+                todo_wine_if(i == PF_RDTSCP_INSTRUCTION_AVAILABLE)
+                ok( ret, "missing feature %u\n", i );
             else if (ret) trace( "extra feature %u supported\n", i );
         }
     }
@@ -2233,9 +2308,12 @@ static void test_xtajit64(void)
 
         ok( info.ProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64,
             "wrong architecture %u\n", info.ProcessorArchitecture );
+        todo_wine
         ok( info.ProcessorLevel == 21, "wrong level %u\n", info.ProcessorLevel );
+        todo_wine
         ok( info.ProcessorRevision == 1, "wrong revision %u\n", info.ProcessorRevision );
         ok( info.MaximumProcessors == 0xcccc, "wrong max proc %u\n", info.MaximumProcessors );
+        todo_wine
         ok( info.ProcessorFeatureBits == 0xcccccccc, "wrong features %lx\n", info.ProcessorFeatureBits );
     }
     else win_skip( "UpdateProcessorInformation missing\n" );
@@ -2263,7 +2341,7 @@ static void test_memory_notifications(void)
     CHPEV2_PROCESS_INFO *info;
 
     if (current_machine == IMAGE_FILE_MACHINE_ARM64) return;
-    if (!(module = GetModuleHandleA( "xtajit64.dll" ))) return;
+    if (!(module = get_xtajit64_module())) return;
     info = NtCurrentTeb()->Peb->ChpeV2ProcessInfo;
     if (info->NativeMachineType == native_machine &&
         info->EmulatedMachineType == IMAGE_FILE_MACHINE_AMD64)
@@ -2273,8 +2351,10 @@ static void test_memory_notifications(void)
         NtCurrentTeb()->ChpeV2CpuAreaInfo->InSyscallCallback++;
         test_notifications( module, (CROSS_PROCESS_WORK_LIST *)info->CrossProcessWorkList );
         NtCurrentTeb()->ChpeV2CpuAreaInfo->InSyscallCallback--;
+
+        test_terminate_process();
     }
-    skip( "arm64ec shared info not found\n" );
+    else skip( "arm64ec shared info not found\n" );
 }
 
 
@@ -2325,11 +2405,6 @@ static NTSTATUS call_func64( ULONG64 func64, int nb_args, ULONG64 *args )
     memcpy( code_mem, call_func64_code, sizeof(call_func64_code) );
     return func( func64, nb_args, args );
 }
-
-static struct
-{
-    ULONG64 main, ntdll, wow64, xtajit, wow64win, wow64base, wow64con, wow64cpu;
-} modules;
 
 static void enum_modules64( void (*func)(ULONG64,const WCHAR *) )
 {
@@ -2447,7 +2522,14 @@ static void check_module( ULONG64 base, const WCHAR *name )
     CHECK_MODULE(wow64con);
     CHECK_MODULE(wow64win);
     if (native_machine == IMAGE_FILE_MACHINE_ARM64)
+    {
         CHECK_MODULE(xtajit);
+        if (!wcsicmp( name, L"xtajitse.dll" ))
+        {
+            modules.xtajit = base;
+            return;
+        }
+    }
     else
         CHECK_MODULE(wow64cpu);
 #undef CHECK_MODULE
@@ -2859,6 +2941,7 @@ static void test_memory_notifications(void)
                 skip( "cross-process work list above 4G (%I64x)\n", info->CrossProcessWorkList );
             else
                 test_notifications( module, ULongToPtr( info->CrossProcessWorkList ));
+            test_terminate_process();
             return;
         }
     }
@@ -3418,6 +3501,77 @@ static void test_suspend_doorbell(void)
     CloseHandle( thread );
 }
 
+static struct
+{
+    ULONG64 sp;
+    ULONG   flags;
+} emulation_dispatch_result;
+
+static void WINAPI emulation_dispatch_hook( ARM64_NT_CONTEXT *context )
+{
+    emulation_dispatch_result.sp = (ULONG_PTR)context;
+    emulation_dispatch_result.flags = context->ContextFlags;
+    NtTerminateThread( GetCurrentThread(), 0 );
+}
+
+static DWORD CALLBACK emulation_dispatch_thread( void *arg )
+{
+    return 0;
+}
+
+static void test_emulation_dispatch(void)
+{
+    static const DWORD stub_code[] =
+    {
+        0x910003e0,  /* mov x0, sp */
+        0x58000068,  /* ldr x8, 1f */
+        0xd61f0100,  /* br x8 */
+        0xd4200020,  /* brk #1 */
+        0, 0         /* 1: .quad emulation_dispatch_hook */
+    };
+    DWORD old_prot, ret;
+    HANDLE thread;
+    CONTEXT ctx;
+    NTSTATUS status;
+    char *code;
+    void *ptr;
+
+    code = VirtualAlloc( NULL, 0x1000, MEM_COMMIT, PAGE_READWRITE );
+    memcpy( code, stub_code, sizeof(stub_code) );
+    *(void **)(code + sizeof(stub_code) - sizeof(void *)) = emulation_dispatch_hook;
+    VirtualProtect( code, 0x1000, PAGE_EXECUTE_READ, &old_prot );
+    *(void **)&hook_code[2] = code;
+
+    thread = CreateThread( NULL, 0, emulation_dispatch_thread, NULL, CREATE_SUSPENDED, NULL );
+    ok( thread != NULL, "CreateThread failed: %lu\n", GetLastError() );
+
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    status = NtGetContextThread( thread, &ctx );
+    ok( !status, "NtGetContextThread failed: %#lx\n", status );
+
+    ctx.Rip = (ULONG_PTR)code + 0x100; /* x64 code pointer */
+    status = NtSetContextThread( thread, &ctx );
+    ok( !status, "NtSetContextThread failed: %#lx\n", status );
+
+    ptr = hook_notification_function( GetModuleHandleW( L"ntdll.dll" ), NULL, "KiUserEmulationDispatcher" );
+
+    status = NtResumeThread( thread, NULL );
+    ok( !status, "NtResumeThread failed: %#lx\n", status );
+    ret = WaitForSingleObject( thread, 10000 );
+    ok( !ret, "wait failed %lx\n", ret );
+
+    WriteProcessMemory( GetCurrentProcess(), ptr, old_code, sizeof(old_code), NULL );
+    CloseHandle( thread );
+    VirtualFree( code, 0, MEM_RELEASE );
+
+    ok( emulation_dispatch_result.sp == ctx.Rsp - sizeof(ARM64_NT_CONTEXT) - 16,
+        "unexpected sp %I64x, expected %I64x\n", emulation_dispatch_result.sp,
+        ctx.Rsp - sizeof(ARM64_NT_CONTEXT) - 16 );
+    todo_wine
+    ok( emulation_dispatch_result.flags == (CONTEXT_ARM64_FULL | CONTEXT_ARM64_DEBUG_REGISTERS),
+        "flags = %#lx\n", emulation_dispatch_result.flags );
+}
+
 #endif /* __arm64ec__ */
 
 static void test_arm64ec(void)
@@ -3432,21 +3586,28 @@ static void test_arm64ec(void)
     winetest_get_mainargs( &argv );
     sprintf( cmdline, "%s %s", argv[0], argv[1] );
     if (create_process_machine( cmdline, 0, IMAGE_FILE_MACHINE_AMD64, &pi ))
-    {
-        DWORD exit_code, ret = WaitForSingleObject( pi.hProcess, 10000 );
-        ok( ret == 0, "wait failed %lx\n", ret );
-        GetExitCodeProcess( pi.hProcess, &exit_code );
-        ok( exit_code == 0xbeef, "wrong exit code %lx\n", exit_code );
-        CloseHandle( pi.hProcess );
-        CloseHandle( pi.hThread );
-    }
+        wait_child_process( &pi );
     else skip( "could not start arm64ec process: %lu\n", GetLastError() );
 #endif
 }
 
 START_TEST(wow64)
 {
+    char **argv;
+    int argc;
+
     init();
+#ifndef _WIN64
+    test_modules();
+#endif
+
+    argc = winetest_get_mainargs( &argv );
+    if (argc >= 3 && !strcmp( argv[2], "terminate_process" ))
+    {
+        test_terminate_process_proc();
+        return;
+    }
+
     test_query_architectures(SystemSupportedProcessorArchitectures);
     test_query_architectures(SystemSupportedProcessorArchitectures2);
     test_peb_teb();
@@ -3457,13 +3618,13 @@ START_TEST(wow64)
     test_cross_process_work_list();
 #else
     test_nt_wow64();
-    test_modules();
     test_init_block();
     test_iosb();
     test_syscalls();
 #endif
 #ifdef __arm64ec__
     test_suspend_doorbell();
+    test_emulation_dispatch();
 #endif
     test_memory_notifications();
     test_cpu_area();

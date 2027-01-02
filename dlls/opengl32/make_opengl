@@ -163,13 +163,16 @@ my %manual_win_thunks =
      "glCreateSyncFromCLeventARB" => 1,
      "glDeleteSync" => 1,
      "glFenceSync" => 1,
+     "glGetAttachedObjectsARB" => 1,
+     "glGetAttachedShaders" => 1,
+     "glGetFramebufferAttachmentParameteriv" => 1,
+     "glGetFramebufferAttachmentParameterivEXT" => 1,
+     "glGetHandleARB" => 1,
+     "glGetNamedFramebufferAttachmentParameteriv" => 1,
+     "glGetNamedFramebufferAttachmentParameterivEXT" => 1,
      "glGetString" => 1,
      "glGetStringi" => 1,
      "glImportSyncEXT" => 1,
-     "glGetFramebufferAttachmentParameteriv" => 1,
-     "glGetFramebufferAttachmentParameterivEXT" => 1,
-     "glGetNamedFramebufferAttachmentParameteriv" => 1,
-     "glGetNamedFramebufferAttachmentParameterivEXT" => 1,
      "wglCreateContextAttribsARB" => 1,
      "wglCreatePbufferARB" => 1,
      "wglDeleteContext" => 1,
@@ -219,6 +222,7 @@ sub manual_unix_thunks($)
 
     return "glDrawPixels"                   if $name =~ /^glDrawPixels/;
     return "glReadPixels"                   if $name =~ /^glReadPixels/;
+    return "glReadnPixels"                  if $name =~ /^glReadnPixels/;
     return "glGetFramebufferParameterivEXT" if $name =~ /^glGetFramebufferParameterivEXT$/;
     return "glGetFramebufferParameteriv"    if $name =~ /^glGetFramebufferParameteriv/;
 
@@ -252,6 +256,7 @@ sub resolve_default_fbo($)
     return 1 if $name =~ /^glCopyTexSubImage/;
     return 1 if $name =~ /^glCopyTextureSubImage/;
     return 1 if $name =~ /^glReadPixels/;
+    return 1 if $name =~ /^glReadnPixels/;
     return 0;
 }
 
@@ -577,7 +582,7 @@ sub generate_unix_thunk($$$$)
         $target = "params->target" if $call_args =~ "params->target";
         $ret .= "    if (!$arg) $arg = get_default_fbo( $teb, $target );\n";
     }
-    $ret .= "    resolve_default_fbo( $teb, TRUE );\n" if resolve_default_fbo( $name );
+    $ret .= "    resolve_default_fbo( $teb );\n" if resolve_default_fbo( $name );
     $ret .= "    push_default_fbo( $teb );\n" if hide_default_fbo( $name );
     $ret .= "    $ret_expr";
     if ($wow64_wrap)
